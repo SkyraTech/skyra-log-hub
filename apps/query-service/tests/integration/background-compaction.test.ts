@@ -14,7 +14,7 @@ import { MaterializeSegmentUseCase } from '../../src/modules/parquet-cache/appli
 import { RecoverMaterializationUseCase } from '../../src/modules/parquet-cache/application/recover-materialization.use-case.js';
 import { CompactionLockCoordinatorService } from '../../src/modules/parquet-cache/application/compaction-lock-coordinator.service.js';
 import { CompactionDiscoveryService } from '../../src/modules/parquet-cache/application/compaction-discovery.service.js';
-import { BackgroundCompactionService } from '../../src/modules/parquet-cache/application/background-compaction.service.js';
+import { BackgroundCompactionService, CompactionHeartbeat } from '../../src/modules/parquet-cache/application/background-compaction.service.js';
 import { PathSafetyService } from '../../src/modules/archive-discovery/infrastructure/path-safety.service.js';
 import { ManifestVerifierService } from '../../src/modules/archive-discovery/application/manifest-verifier.service.js';
 import { InMemoryArchiveSegmentRepository } from '../../src/modules/archive-discovery/infrastructure/in-memory-archive-segment.repository.js';
@@ -479,7 +479,7 @@ describe('Background Storage Compaction & Parquet Materialization (Q-06E / BL-06
       fs.writeFileSync(claimFile, JSON.stringify(expiredClaim), 'utf8');
 
       // Lock recovery should reclaim or clean it
-      const recovered = lockCoordinator.recoverStaleClaims();
+      const recovered = await lockCoordinator.recoverStaleClaims();
       assert.ok(recovered >= 1, 'Should recover at least 1 expired claim');
       assert.equal(fs.existsSync(claimFile), false, 'Expired claim file should be removed');
     });
@@ -1072,6 +1072,340 @@ describe('Background Storage Compaction & Parquet Materialization (Q-06E / BL-06
 
       restartedCompactor.resetFailureTrackers();
       assert.equal(fs.existsSync(failureFile), false, 'Resetting trackers must remove persistent state file');
+    });
+
+    it('resolves simultaneous stale claim takeover with a single authoritative owner (Scenario 1 & 8 / Risk B)', async () => {
+      const fixture = createSealedSegmentFixture(tenantId, projectId, environment, serviceName, partitionDate, 'segment-simul-takeover.jsonl', 5);
+      const descriptor = {
+        id: fixture.segmentRecord.id,
+        tenantId,
+        projectId,
+        environment,
+        serviceName,
+        date: partitionDate,
+        segmentFilename: 'segment-simul-takeover.jsonl',
+        resolvedPath: fixture.fullPath,
+        byteSize: Number(fixture.segmentRecord.byteSize),
+        recordCount: 5,
+        sha256Checksum: fixture.sha256,
+        firstEventTimestamp: fixture.segmentRecord.firstEventTimestamp.toISOString(),
+        lastEventTimestamp: fixture.segmentRecord.lastEventTimestamp.toISOString(),
+        finalizedAt: fixture.segmentRecord.finalizedAt.toISOString(),
+        verifiedAt: new Date().toISOString(),
+        integrityStatus: 'VERIFIED' as const,
+      };
+
+      // Create an expired claim file on disk directly
+      const keyHash = lockCoordinator.buildKeyHash(lockCoordinator.buildSegmentKey(descriptor));
+      const claimFile = path.join(parquetPathSafety.getClaimsDirectory(), `${keyHash}.claim.json`);
+      fs.writeFileSync(claimFile, JSON.stringify({
+        claimId: 'old-claim-id',
+        generation: 1,
+        workerId: 'dead-worker',
+        tenantId,
+        projectId,
+        environment,
+        serviceName,
+        date: partitionDate,
+        segmentFilename: 'segment-simul-takeover.jsonl',
+        sha256Checksum: fixture.sha256,
+        claimedAt: new Date(Date.now() - 60000).toISOString(),
+        lastHeartbeatAt: new Date(Date.now() - 60000).toISOString(),
+        expiresAt: new Date(Date.now() - 5000).toISOString(),
+        leaseTtlMs: 5000,
+        status: 'ACTIVE',
+        topology: 'STANDALONE_FILESYSTEM',
+      }, null, 2), 'utf8');
+
+      const coord1 = new CompactionLockCoordinatorService(parquetPathSafety, config, audit);
+      const coord2 = new CompactionLockCoordinatorService(parquetPathSafety, config, audit);
+
+      // Both contenders simultaneously attempt takeover
+      const [h1, h2] = await Promise.all([
+        coord1.claimSegment(descriptor),
+        coord2.claimSegment(descriptor),
+      ]);
+
+      const winners = [h1, h2].filter((h) => h !== null);
+      const losers = [h1, h2].filter((h) => h === null);
+
+      assert.equal(winners.length, 1, 'Exactly one contender must win takeover');
+      assert.equal(losers.length, 1, 'Exactly one contender must be rejected');
+      assert.equal(winners[0]?.generation, 2, 'Winner must increment generation to 2');
+
+      await (h1 ? coord1.releaseClaim(h1) : coord2.releaseClaim(h2!));
+    });
+
+    it('stale scanner racing with replacement claim never deletes valid successor (Scenario 2 / Risk A)', async () => {
+      const fixture = createSealedSegmentFixture(tenantId, projectId, environment, serviceName, partitionDate, 'segment-stale-scan.jsonl', 5);
+      const descriptor = {
+        id: fixture.segmentRecord.id,
+        tenantId,
+        projectId,
+        environment,
+        serviceName,
+        date: partitionDate,
+        segmentFilename: 'segment-stale-scan.jsonl',
+        resolvedPath: fixture.fullPath,
+        byteSize: Number(fixture.segmentRecord.byteSize),
+        recordCount: 5,
+        sha256Checksum: fixture.sha256,
+        firstEventTimestamp: fixture.segmentRecord.firstEventTimestamp.toISOString(),
+        lastEventTimestamp: fixture.segmentRecord.lastEventTimestamp.toISOString(),
+        finalizedAt: fixture.segmentRecord.finalizedAt.toISOString(),
+        verifiedAt: new Date().toISOString(),
+        integrityStatus: 'VERIFIED' as const,
+      };
+
+      const h1 = await lockCoordinator.claimSegment(descriptor);
+      assert.ok(h1);
+      const raw = fs.readFileSync(h1.claimFilePath, 'utf8');
+      const claim1 = JSON.parse(raw);
+      claim1.expiresAt = new Date(Date.now() - 5000).toISOString();
+      fs.writeFileSync(h1.claimFilePath, JSON.stringify(claim1, null, 2), 'utf8');
+
+      const coord2 = new CompactionLockCoordinatorService(parquetPathSafety, config, audit);
+      const h2 = await coord2.claimSegment(descriptor);
+      assert.ok(h2);
+      assert.equal(h2.generation, 2);
+
+      // Stale scanner runs
+      await lockCoordinator.recoverStaleClaims();
+
+      // Worker 2 replacement claim must survive
+      assert.ok(fs.existsSync(h2.claimFilePath), 'Worker 2 claim file must NOT be deleted by stale scanner');
+      const preserved = JSON.parse(fs.readFileSync(h2.claimFilePath, 'utf8'));
+      assert.equal(preserved.claimId, h2.claimId);
+      assert.equal(preserved.generation, 2);
+
+      await coord2.releaseClaim(h2);
+    });
+
+    it('heartbeat renewal cannot overwrite newer generation or restore obsolete claim (Scenario 3 / Risk C)', async () => {
+      const fixture = createSealedSegmentFixture(tenantId, projectId, environment, serviceName, partitionDate, 'segment-heartbeat-race.jsonl', 5);
+      const descriptor = {
+        id: fixture.segmentRecord.id,
+        tenantId,
+        projectId,
+        environment,
+        serviceName,
+        date: partitionDate,
+        segmentFilename: 'segment-heartbeat-race.jsonl',
+        resolvedPath: fixture.fullPath,
+        byteSize: Number(fixture.segmentRecord.byteSize),
+        recordCount: 5,
+        sha256Checksum: fixture.sha256,
+        firstEventTimestamp: fixture.segmentRecord.firstEventTimestamp.toISOString(),
+        lastEventTimestamp: fixture.segmentRecord.lastEventTimestamp.toISOString(),
+        finalizedAt: fixture.segmentRecord.finalizedAt.toISOString(),
+        verifiedAt: new Date().toISOString(),
+        integrityStatus: 'VERIFIED' as const,
+      };
+
+      const h1 = await lockCoordinator.claimSegment(descriptor);
+      assert.ok(h1);
+      assert.equal(h1.generation, 1);
+
+      // Expire h1
+      const raw = fs.readFileSync(h1.claimFilePath, 'utf8');
+      const c1 = JSON.parse(raw);
+      c1.expiresAt = new Date(Date.now() - 5000).toISOString();
+      fs.writeFileSync(h1.claimFilePath, JSON.stringify(c1, null, 2), 'utf8');
+
+      // Worker 2 takes over
+      const coord2 = new CompactionLockCoordinatorService(parquetPathSafety, config, audit);
+      const h2 = await coord2.claimSegment(descriptor);
+      assert.ok(h2);
+      assert.equal(h2.generation, 2);
+
+      // Worker 1 attempts renewal: must be rejected
+      const renewed = await lockCoordinator.renewLease(h1);
+      assert.equal(renewed, false, 'Heartbeat renewal must be rejected for superseded worker');
+
+      const checkData = JSON.parse(fs.readFileSync(h2.claimFilePath, 'utf8'));
+      assert.equal(checkData.claimId, h2.claimId, 'Claim must belong to Worker 2');
+      assert.equal(checkData.generation, 2, 'Generation must remain 2');
+
+      await coord2.releaseClaim(h2);
+    });
+
+    it('stale release cannot remove successor claim even if ownership changes (Scenario 4 / Risk D)', async () => {
+      const fixture = createSealedSegmentFixture(tenantId, projectId, environment, serviceName, partitionDate, 'segment-release-race.jsonl', 5);
+      const descriptor = {
+        id: fixture.segmentRecord.id,
+        tenantId,
+        projectId,
+        environment,
+        serviceName,
+        date: partitionDate,
+        segmentFilename: 'segment-release-race.jsonl',
+        resolvedPath: fixture.fullPath,
+        byteSize: Number(fixture.segmentRecord.byteSize),
+        recordCount: 5,
+        sha256Checksum: fixture.sha256,
+        firstEventTimestamp: fixture.segmentRecord.firstEventTimestamp.toISOString(),
+        lastEventTimestamp: fixture.segmentRecord.lastEventTimestamp.toISOString(),
+        finalizedAt: fixture.segmentRecord.finalizedAt.toISOString(),
+        verifiedAt: new Date().toISOString(),
+        integrityStatus: 'VERIFIED' as const,
+      };
+
+      const h1 = await lockCoordinator.claimSegment(descriptor);
+      assert.ok(h1);
+
+      const raw = fs.readFileSync(h1.claimFilePath, 'utf8');
+      const c1 = JSON.parse(raw);
+      c1.expiresAt = new Date(Date.now() - 5000).toISOString();
+      fs.writeFileSync(h1.claimFilePath, JSON.stringify(c1, null, 2), 'utf8');
+
+      const coord2 = new CompactionLockCoordinatorService(parquetPathSafety, config, audit);
+      const h2 = await coord2.claimSegment(descriptor);
+      assert.ok(h2);
+      assert.equal(h2.generation, 2);
+
+      await lockCoordinator.releaseClaim(h1);
+
+      assert.ok(fs.existsSync(h2.claimFilePath), 'Worker 2 claim file must be preserved');
+      const preserved = JSON.parse(fs.readFileSync(h2.claimFilePath, 'utf8'));
+      assert.equal(preserved.claimId, h2.claimId);
+      assert.equal(preserved.generation, 2);
+
+      await coord2.releaseClaim(h2);
+    });
+
+    it('fenced publication rejects superseded worker and linearizes artifact creation (Scenario 10 / Section 5)', async () => {
+      const fixture = createSealedSegmentFixture(tenantId, projectId, environment, serviceName, partitionDate, 'segment-fenced-linear.jsonl', 5);
+      const descriptor = {
+        id: fixture.segmentRecord.id,
+        tenantId,
+        projectId,
+        environment,
+        serviceName,
+        date: partitionDate,
+        segmentFilename: 'segment-fenced-linear.jsonl',
+        resolvedPath: fixture.fullPath,
+        byteSize: Number(fixture.segmentRecord.byteSize),
+        recordCount: 5,
+        sha256Checksum: fixture.sha256,
+        firstEventTimestamp: fixture.segmentRecord.firstEventTimestamp.toISOString(),
+        lastEventTimestamp: fixture.segmentRecord.lastEventTimestamp.toISOString(),
+        finalizedAt: fixture.segmentRecord.finalizedAt.toISOString(),
+        verifiedAt: new Date().toISOString(),
+        integrityStatus: 'VERIFIED' as const,
+      };
+
+      const h1 = await lockCoordinator.claimSegment(descriptor);
+      assert.ok(h1);
+
+      const raw = fs.readFileSync(h1.claimFilePath, 'utf8');
+      const c1 = JSON.parse(raw);
+      c1.expiresAt = new Date(Date.now() - 5000).toISOString();
+      fs.writeFileSync(h1.claimFilePath, JSON.stringify(c1, null, 2), 'utf8');
+
+      const coord2 = new CompactionLockCoordinatorService(parquetPathSafety, config, audit);
+      const h2 = await coord2.claimSegment(descriptor);
+      assert.ok(h2);
+
+      let publicationExecuted = false;
+      await assert.rejects(
+        async () => {
+          await lockCoordinator.executeFencedPublication(h1, async () => {
+            publicationExecuted = true;
+          });
+        },
+        /Publication fenced: lease overtaken|lease expired/i,
+      );
+
+      assert.equal(publicationExecuted, false, 'Publication callback must never execute if fenced');
+
+      await coord2.releaseClaim(h2);
+    });
+
+    it('heartbeat controller prevents overlapping ticks and cleanly shuts down (Scenario 13 & 14)', async () => {
+      const fixture = createSealedSegmentFixture(tenantId, projectId, environment, serviceName, partitionDate, 'segment-hb-sync.jsonl', 5);
+      const descriptor = {
+        id: fixture.segmentRecord.id,
+        tenantId,
+        projectId,
+        environment,
+        serviceName,
+        date: partitionDate,
+        segmentFilename: 'segment-hb-sync.jsonl',
+        resolvedPath: fixture.fullPath,
+        byteSize: Number(fixture.segmentRecord.byteSize),
+        recordCount: 5,
+        sha256Checksum: fixture.sha256,
+        firstEventTimestamp: fixture.segmentRecord.firstEventTimestamp.toISOString(),
+        lastEventTimestamp: fixture.segmentRecord.lastEventTimestamp.toISOString(),
+        finalizedAt: fixture.segmentRecord.finalizedAt.toISOString(),
+        verifiedAt: new Date().toISOString(),
+        integrityStatus: 'VERIFIED' as const,
+      };
+
+      const h1 = await lockCoordinator.claimSegment(descriptor);
+      assert.ok(h1);
+
+      let stopped = false;
+      const hb = new CompactionHeartbeat(
+        lockCoordinator,
+        h1,
+        25,
+        audit as any,
+        descriptor.segmentFilename,
+        () => stopped,
+      );
+
+      await new Promise((r) => setTimeout(r, 80));
+
+      stopped = true;
+      await hb.stop();
+
+      await lockCoordinator.releaseClaim(h1);
+
+      assert.equal(fs.existsSync(h1.claimFilePath), false, 'Claim file must be unlinked');
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(fs.existsSync(h1.claimFilePath), false, 'Late heartbeat must never recreate unlinked claim');
+    });
+
+    it('merges concurrent failure-state updates without losing records (Scenario 15 / Risk E)', async () => {
+      compactor.resetFailureTrackers();
+
+      const failureFile = path.join(parquetPathSafety.getCacheRoot(), '.state', 'compaction-failures.json');
+      fs.mkdirSync(path.dirname(failureFile), { recursive: true });
+
+      fs.writeFileSync(failureFile, JSON.stringify({
+        version: '1.0',
+        updatedAt: new Date().toISOString(),
+        failures: {
+          'seg-A': {
+            segmentKey: 'seg-A',
+            failureCount: 2,
+            firstFailureTime: Date.now() - 1000,
+            lastFailureTime: Date.now() - 500,
+            lastError: 'Disk error A',
+            terminal: false,
+          },
+        },
+      }, null, 2), 'utf8');
+
+      compactor['failureTrackers'].set('seg-B', {
+        failureCount: 1,
+        firstFailureTime: Date.now(),
+        lastFailureTime: Date.now(),
+        lastError: 'Parse error B',
+        terminal: false,
+      });
+
+      compactor['savePersistentFailures']();
+
+      const raw = fs.readFileSync(failureFile, 'utf8');
+      const state = JSON.parse(raw);
+      assert.ok(state.failures['seg-A'], 'seg-A from disk must be preserved in merge');
+      assert.ok(state.failures['seg-B'], 'seg-B from memory must be present in merge');
+      assert.equal(state.failures['seg-A'].failureCount, 2);
+      assert.equal(state.failures['seg-B'].failureCount, 1);
+
+      compactor.resetFailureTrackers();
     });
   });
 });

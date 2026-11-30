@@ -45,7 +45,7 @@ export interface CompactionClaim {
   readonly lastHeartbeatAt: string;
   readonly expiresAt: string;
   readonly leaseTtlMs: number;
-  readonly status: 'ACTIVE' | 'CONVERTING' | 'PUBLISHING' | 'RELEASED';
+  readonly status: 'ACTIVE' | 'CONVERTING' | 'PUBLISHING' | 'RELEASED' | 'COMPLETED';
   readonly topology: 'STANDALONE_FILESYSTEM' | 'DISTRIBUTED_POSTGRES_COORDINATED';
 }
 

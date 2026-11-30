@@ -25,7 +25,10 @@ export class MaterializeSegmentUseCase {
   public async execute(
     canonicalDescriptor: TrustedArchiveSegmentDescriptor,
     correlationId?: string,
-    options?: { verifyOwnership?: () => Promise<boolean> | boolean },
+    options?: {
+      verifyOwnership?: () => Promise<boolean> | boolean;
+      executeWithFencing?: <T>(fn: () => Promise<T> | T) => Promise<T>;
+    },
   ): Promise<MaterializationResult> {
     if (!this.config.parquetMaterializationEnabled) {
       return {

@@ -24,7 +24,10 @@ export class DuckDbParquetConverter {
   public async convertSegment(
     canonicalDescriptor: TrustedArchiveSegmentDescriptor,
     jobId?: string,
-    options?: { verifyOwnership?: () => Promise<boolean> | boolean },
+    options?: {
+      verifyOwnership?: () => Promise<boolean> | boolean;
+      executeWithFencing?: <T>(fn: () => Promise<T> | T) => Promise<T>;
+    },
   ): Promise<MaterializationResult> {
     const startTimeNs = process.hrtime.bigint();
     const effectiveJobId = jobId ?? crypto.randomUUID();
@@ -131,9 +134,17 @@ export class DuckDbParquetConverter {
         }
       }
 
-      // 5. Atomic Publication
-      this.atomicPublish(paths.stagingParquetPath, paths.parquetPath);
-      this.atomicPublish(paths.stagingMetadataPath, paths.metadataPath);
+      // 5. Atomic Publication with Enforceable Fencing Boundary
+      const doPublish = () => {
+        this.atomicPublish(paths.stagingParquetPath, paths.parquetPath);
+        this.atomicPublish(paths.stagingMetadataPath, paths.metadataPath);
+      };
+
+      if (options?.executeWithFencing) {
+        await options.executeWithFencing(doPublish);
+      } else {
+        doPublish();
+      }
 
       const durationMs = Number(process.hrtime.bigint() - startTimeNs) / 1_000_000;
 

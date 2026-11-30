@@ -270,7 +270,21 @@ test('Q-06E / Q-06F: Safe Background Storage Compaction & Live PostgreSQL/DuckDB
     const renewed = await lockCoordinator.renewLease(lock1, 6000);
     assert.equal(renewed, true, 'Worker 1 heartbeat renewal must succeed over live dedicated DB session');
 
-    // Release lock 1
+    // Test DB Session Loss Fencing (Scenario 6)
+    // End the dedicated dbClient to simulate session drop
+    await lock1.dbClient.end();
+    const sessionLostVerify = await lockCoordinator.verifyOwnership(lock1);
+    assert.equal(sessionLostVerify, false, 'verifyOwnership must return false when live DB session is dropped');
+
+    await assert.rejects(
+      async () => {
+        await lockCoordinator.executeFencedPublication(lock1, async () => {});
+      },
+      /Publication fenced: DB session lost/i,
+      'executeFencedPublication must reject when DB session is dropped'
+    );
+
+    // Release lock 1 (safe cleanup)
     await lockCoordinator.releaseClaim(lock1);
     try { fs.rmSync(tempCacheRoot2, { recursive: true, force: true }); } catch {}
 

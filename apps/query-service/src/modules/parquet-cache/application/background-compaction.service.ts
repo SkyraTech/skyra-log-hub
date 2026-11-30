@@ -17,6 +17,7 @@ import type {
   CompactionProgress,
   CompactionJobResult,
   CompactionCycleOptions,
+  LockHandle,
   PersistentFailureRecord,
   PersistentFailureState,
 } from '../domain/compaction.types.js';
@@ -27,6 +28,80 @@ export interface FailureTracker {
   lastFailureTime: number;
   lastError: string;
   terminal: boolean;
+}
+
+/**
+ * Manages synchronized heartbeat lease extension for an active compaction task.
+ * Guarantees no overlapping asynchronous renewal callbacks and ensures that in-flight
+ * renewals are fully stopped before claim release, preventing late renewals from recreating
+ * released claims.
+ */
+export class CompactionHeartbeat {
+  private active = true;
+  private timeoutId?: NodeJS.Timeout;
+  private inFlightRenewal?: Promise<boolean>;
+  private revoked = false;
+
+  constructor(
+    private readonly lockCoordinator: CompactionLockCoordinatorService,
+    private readonly handle: LockHandle,
+    private readonly intervalMs: number,
+    private readonly logger: Logger,
+    private readonly segmentFilename: string,
+    private readonly isServiceStopped: () => boolean,
+  ) {
+    this.scheduleNext();
+  }
+
+  public isRevoked(): boolean {
+    return this.revoked;
+  }
+
+  private scheduleNext(): void {
+    if (!this.active || this.revoked || this.isServiceStopped()) return;
+    this.timeoutId = setTimeout(() => {
+      void this.tick();
+    }, this.intervalMs);
+    this.timeoutId.unref();
+  }
+
+  private async tick(): Promise<void> {
+    if (!this.active || this.revoked || this.isServiceStopped()) return;
+    const renewalPromise = this.lockCoordinator.renewLease(this.handle);
+    this.inFlightRenewal = renewalPromise;
+
+    try {
+      const renewed = await renewalPromise;
+      if (!renewed) {
+        this.revoked = true;
+        this.logger.warn(`Heartbeat renewal failed for ${this.segmentFilename}; worker lost lease ownership.`);
+      }
+    } catch (err: unknown) {
+      this.revoked = true;
+      this.logger.warn(`Heartbeat renewal threw for ${this.segmentFilename}: ${String(err)}`);
+    } finally {
+      this.inFlightRenewal = undefined;
+      if (this.active && !this.revoked && !this.isServiceStopped()) {
+        this.scheduleNext();
+      }
+    }
+  }
+
+  public async stop(): Promise<void> {
+    this.active = false;
+    if (this.timeoutId) {
+      clearTimeout(this.timeoutId);
+      this.timeoutId = undefined;
+    }
+    if (this.inFlightRenewal) {
+      try {
+        await this.inFlightRenewal;
+      } catch {
+        // ignore during stop
+      }
+      this.inFlightRenewal = undefined;
+    }
+  }
 }
 
 @Injectable()
@@ -71,7 +146,7 @@ export class BackgroundCompactionService implements OnApplicationBootstrap, OnMo
     // Initial startup recovery: clean orphaned temporary staging files & expired claims
     try {
       this.recoverUseCase.execute();
-      this.lockCoordinator.recoverStaleClaims();
+      await this.lockCoordinator.recoverStaleClaims();
     } catch (err: unknown) {
       this.logger.warn(`Startup compaction recovery warning: ${String(err)}`);
     }
@@ -140,7 +215,7 @@ export class BackgroundCompactionService implements OnApplicationBootstrap, OnMo
     });
 
     // 1. Cycle recovery: clean expired claims before processing
-    const staleClaimsRecovered = this.lockCoordinator.recoverStaleClaims();
+    const staleClaimsRecovered = await this.lockCoordinator.recoverStaleClaims();
     if (staleClaimsRecovered > 0) {
       this.logger.log(`Recovered ${staleClaimsRecovered} expired compaction claims before cycle`);
     }
@@ -204,25 +279,29 @@ export class BackgroundCompactionService implements OnApplicationBootstrap, OnMo
 
         totalClaimed++;
 
-        // B. Set up active heartbeat renewal
-        let leaseRevoked = false;
+        // B. Set up active synchronized heartbeat renewal
         const heartbeatInterval = Math.max(200, Math.floor(handle.leaseTtlMs / 3));
-        const heartbeatTimer = setInterval(async () => {
-          if (leaseRevoked || this.stopped) return;
-          const renewed = await this.lockCoordinator.renewLease(handle);
-          if (!renewed) {
-            leaseRevoked = true;
-            this.logger.warn(`Heartbeat renewal failed for ${descriptor.segmentFilename}; worker lost lease ownership.`);
-          }
-        }, heartbeatInterval);
-        heartbeatTimer.unref();
+        const heartbeat = new CompactionHeartbeat(
+          this.lockCoordinator,
+          handle,
+          heartbeatInterval,
+          this.logger,
+          descriptor.segmentFilename,
+          () => this.stopped,
+        );
 
         try {
-          // C. Materialize to Parquet reusing DuckDB converter with pre-publication fencing
+          // C. Materialize to Parquet reusing DuckDB converter with pre-publication fencing and fenced boundary
           const result = await this.materializeUseCase.execute(descriptor, correlationId, {
             verifyOwnership: async () => {
-              if (leaseRevoked) return false;
+              if (heartbeat.isRevoked()) return false;
               return this.lockCoordinator.verifyOwnership(handle);
+            },
+            executeWithFencing: async (publishFn) => {
+              if (heartbeat.isRevoked()) {
+                throw new Error(`Publication fenced: lease revoked for ${descriptor.segmentFilename}`);
+              }
+              return this.lockCoordinator.executeFencedPublication(handle, publishFn);
             },
           });
 
@@ -315,8 +394,8 @@ export class BackgroundCompactionService implements OnApplicationBootstrap, OnMo
             return jobResult;
           }
         } finally {
-          clearInterval(heartbeatTimer);
-          // Release distributed claim verifying generation
+          await heartbeat.stop();
+          // Release distributed claim verifying generation under mutex
           await this.lockCoordinator.releaseClaim(handle);
         }
       });
@@ -393,6 +472,7 @@ export class BackgroundCompactionService implements OnApplicationBootstrap, OnMo
 
   /**
    * Loads persisted failure records from disk across service restarts.
+   * Gracefully quarantines corrupted or truncated files without crashing.
    */
   private loadPersistentFailures(): void {
     try {
@@ -412,40 +492,117 @@ export class BackgroundCompactionService implements OnApplicationBootstrap, OnMo
       }
     } catch (err: unknown) {
       this.logger.warn(`Failed reading persistent compaction failure state: ${String(err)}`);
+      try {
+        const corruptPath = `${this.failureStatePath}.corrupt-${Date.now()}`;
+        if (fs.existsSync(this.failureStatePath)) {
+          fs.renameSync(this.failureStatePath, corruptPath);
+          this.logger.warn(`Quarantined corrupted failure state to ${corruptPath}`);
+        }
+      } catch {
+        // ignore
+      }
     }
   }
 
   /**
    * Atomically persists bounded failure records to disk.
+   * Merges on-disk state with in-memory state under a file lock to prevent losing
+   * failure records written concurrently by other workers.
    */
   private savePersistentFailures(): void {
+    const lockPath = `${this.failureStatePath}.lock`;
+    const acquireLock = (): boolean => {
+      try {
+        const fd = fs.openSync(lockPath, 'wx');
+        fs.closeSync(fd);
+        return true;
+      } catch {
+        try {
+          const stat = fs.statSync(lockPath);
+          if (Date.now() - stat.mtimeMs > 5000) {
+            fs.unlinkSync(lockPath);
+            const fd2 = fs.openSync(lockPath, 'wx');
+            fs.closeSync(fd2);
+            return true;
+          }
+        } catch {
+          // ignore
+        }
+        return false;
+      }
+    };
+
     try {
       const stateDir = path.dirname(this.failureStatePath);
       this.pathSafety.ensureDirectoryExists(stateDir);
 
-      // Bound to most recent 1,000 entries
-      const entries = Array.from(this.failureTrackers.entries()).slice(-1000);
-      const failures: Record<string, PersistentFailureRecord> = {};
-      for (const [key, val] of entries) {
-        failures[key] = {
-          segmentKey: key,
-          failureCount: val.failureCount,
-          firstFailureTime: val.firstFailureTime,
-          lastFailureTime: val.lastFailureTime,
-          lastError: val.lastError,
-          terminal: val.terminal,
-        };
+      let locked = false;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        if (acquireLock()) {
+          locked = true;
+          break;
+        }
       }
 
-      const state: PersistentFailureState = {
-        version: '1.0',
-        updatedAt: new Date().toISOString(),
-        failures,
-      };
+      try {
+        const onDiskFailures: Record<string, PersistentFailureRecord> = {};
+        if (fs.existsSync(this.failureStatePath)) {
+          try {
+            const raw = fs.readFileSync(this.failureStatePath, 'utf8');
+            const parsed = JSON.parse(raw) as PersistentFailureState;
+            if (parsed && parsed.failures) {
+              Object.assign(onDiskFailures, parsed.failures);
+            }
+          } catch {
+            // ignore parse error during merge
+          }
+        }
 
-      const tmpPath = `${this.failureStatePath}.tmp-${Date.now()}`;
-      fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf8');
-      fs.renameSync(tmpPath, this.failureStatePath);
+        // Merge in-memory failures over on-disk failures
+        for (const [key, val] of this.failureTrackers.entries()) {
+          const existing = onDiskFailures[key];
+          if (!existing || val.lastFailureTime >= existing.lastFailureTime) {
+            onDiskFailures[key] = {
+              segmentKey: key,
+              failureCount: val.failureCount,
+              firstFailureTime: val.firstFailureTime,
+              lastFailureTime: val.lastFailureTime,
+              lastError: val.lastError,
+              terminal: val.terminal,
+            };
+          }
+        }
+
+        // Bound to most recent 1,000 entries
+        const sortedEntries = Object.entries(onDiskFailures)
+          .sort((a, b) => a[1].lastFailureTime - b[1].lastFailureTime)
+          .slice(-1000);
+
+        const boundedFailures: Record<string, PersistentFailureRecord> = {};
+        for (const [k, v] of sortedEntries) {
+          boundedFailures[k] = v;
+        }
+
+        const state: PersistentFailureState = {
+          version: '1.0',
+          updatedAt: new Date().toISOString(),
+          failures: boundedFailures,
+        };
+
+        const tmpPath = `${this.failureStatePath}.tmp-${process.pid}-${Date.now()}`;
+        fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf8');
+        fs.renameSync(tmpPath, this.failureStatePath);
+      } finally {
+        if (locked) {
+          try {
+            if (fs.existsSync(lockPath)) {
+              fs.unlinkSync(lockPath);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
     } catch (err: unknown) {
       this.logger.warn(`Failed persisting compaction failure state: ${String(err)}`);
     }
