@@ -72,6 +72,8 @@ export class QueryConfigService {
     const compactionBatchSize = Number.parseInt(process.env['COMPACTION_BATCH_SIZE'] ?? '10', 10);
     const compactionMaxWorkers = Number.parseInt(process.env['COMPACTION_MAX_WORKERS'] ?? '2', 10);
     const compactionLockTtlMs = Number.parseInt(process.env['COMPACTION_LOCK_TTL_MS'] ?? '300000', 10);
+    const compactionMutexTimeoutMs = Number.parseInt(process.env['COMPACTION_MUTEX_TIMEOUT_MS'] ?? '3000', 10);
+    const compactionMutexLeaseTtlMs = Number.parseInt(process.env['COMPACTION_MUTEX_LEASE_TTL_MS'] ?? '30000', 10);
     const compactionRetryBackoffMs = Number.parseInt(process.env['COMPACTION_RETRY_BACKOFF_MS'] ?? '5000', 10);
     const compactionMaxRetries = Number.parseInt(process.env['COMPACTION_MAX_RETRIES'] ?? '3', 10);
     const compactionDeferLegalHold = process.env['COMPACTION_DEFER_LEGAL_HOLD'] === 'true';
@@ -110,6 +112,8 @@ export class QueryConfigService {
       compactionBatchSize: isNaN(compactionBatchSize) ? 10 : compactionBatchSize,
       compactionMaxWorkers: isNaN(compactionMaxWorkers) ? 2 : compactionMaxWorkers,
       compactionLockTtlMs: isNaN(compactionLockTtlMs) ? 300000 : compactionLockTtlMs,
+      compactionMutexTimeoutMs: isNaN(compactionMutexTimeoutMs) ? 3000 : compactionMutexTimeoutMs,
+      compactionMutexLeaseTtlMs: isNaN(compactionMutexLeaseTtlMs) ? 30000 : compactionMutexLeaseTtlMs,
       compactionRetryBackoffMs: isNaN(compactionRetryBackoffMs) ? 5000 : compactionRetryBackoffMs,
       compactionMaxRetries: isNaN(compactionMaxRetries) ? 3 : compactionMaxRetries,
       compactionDeferLegalHold,
@@ -295,6 +299,14 @@ export class QueryConfigService {
 
   public get compactionLockTtlMs(): number {
     return this.config.compactionLockTtlMs;
+  }
+
+  public get compactionMutexTimeoutMs(): number {
+    return this.config.compactionMutexTimeoutMs ?? 3000;
+  }
+
+  public get compactionMutexLeaseTtlMs(): number {
+    return this.config.compactionMutexLeaseTtlMs ?? 30000;
   }
 
   public get compactionRetryBackoffMs(): number {

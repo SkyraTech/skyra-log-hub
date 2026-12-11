@@ -201,33 +201,34 @@ Skyra LogHub is a high-performance, enterprise-grade distributed logging, ingest
 - **Backend Authority:** `apps/admin-service` (`RetentionService`, `RetentionController`).
 - **Security Considerations:** Scoped to authorized tenant; legal hold release requires elevated organization owner authority; all mutations generate immutable `RETENTION_POLICY_CHANGED` audit records.
 
-### 3.11 Automated Background Compaction & Parquet Materialization (BL-06 / Q-06G Hardened)
+### 3.11 Automated Background Compaction & Parquet Materialization (BL-06 / Q-06H Hardened)
 - **Purpose:** Automatically and continuously discover sealed archive JSONL segments and materialize them into columnar Apache Parquet artifacts for optimal query performance, without requiring user queries to initiate conversion.
 - **User Roles:** Autonomous background system worker running within `apps/query-service`.
 - **Supported Operations:**
   - Continuous segment discovery combining PostgreSQL `ArchiveSegment` catalog lookups with filesystem walk fallback.
   - Manifest cryptographic verification ensuring companion `.manifest.json` digest, record count, and schema version match prior to materialization.
-  - Authoritative dual-layer distributed coordination: dedicated-session PostgreSQL advisory locks (`pg_try_advisory_lock`) acquired FIRST in distributed mode, combined with atomic filesystem claim files (`.claims/`) serialized under an intra-process and cross-process segment mutex (`.coord.lock`).
+  - Authoritative dual-layer distributed coordination: dedicated-session PostgreSQL advisory locks (`pg_try_advisory_lock`) acquired FIRST in distributed mode, combined with atomic filesystem claim files (`.claims/`) serialized under an intra-process and cross-process fail-closed segment mutex (`.coord.lock`).
+  - Fail-closed mutex contract (`SegmentMutexAcquisitionError`): protected callbacks never execute without strict mutex ownership; recursive acquisition is rejected to prevent deadlocks; fixed-time eviction is prohibited in favor of OS PID liveness checks, in-process active lock registries, and PostgreSQL clock/advisory lock verification.
   - Generational fencing tokens (`generation`) and unforgeable `claimId` ownership on every claim lease.
-  - Single-winner takeover guarantee: simultaneous recovery attempts on expired claims are serialized, guaranteeing exactly one authoritative successor.
-  - Stale scan race safety: background stale claim cleanup verifies lease identity under mutex and will never delete a valid successor's replacement claim.
-  - Synchronized heartbeat lifecycle (`CompactionHeartbeat`): sequential scheduling prevents overlapping async callbacks, and shutdown cleanly awaits in-flight renewal before release.
+  - Single-winner takeover guarantee: simultaneous recovery attempts on expired claims or dead-PID locks are serialized via atomic `.gate` coordination, guaranteeing exactly one authoritative successor.
+  - Stale scan race safety: background stale claim cleanup checks PostgreSQL advisory locks first in distributed mode and verifies lease identity under mutex, never deleting a valid successor's replacement claim.
+  - Synchronized heartbeat lifecycle (`CompactionHeartbeat` and mutex heartbeats): sequential scheduling prevents overlapping async callbacks, and shutdown cleanly awaits in-flight renewal before release.
   - Enforceable publication fencing boundary (`executeFencedPublication`): verifies DB session liveness and lease generation under mutex, linearizing artifact creation and preventing stale workers from publishing.
-  - Safe claim release: stale workers cannot delete newer replacement claims owned by subsequent generations.
+  - Safe claim release: stale workers cannot delete newer replacement claims owned by subsequent generations; dedicated DB locks always clean up cleanly.
   - Mandatory fail-closed database coordination: when database coordination is configured, connection failures or lock contention fail closed immediately without unsafe file-only fallback.
-  - Durable failure state tracking across process restarts (`.state/compaction-failures.json`) capping retries at `compactionMaxRetries`, merging concurrent updates, and quarantining corrupt state files.
+  - Durable failure state tracking across process restarts (`.state/compaction-failures.json`) with fail-closed lock acquisition, concurrent update merging, explicit cleared-key removal, retry capping at `compactionMaxRetries`, and corrupt state quarantine.
   - Safe, atomic Parquet materialization using DuckDB with staging files and instant rename.
   - Automatic startup crash recovery and stale claim lease reclamation.
   - Bounded concurrency worker pools with exponential backoff on retryable failures.
   - Retention policy and legal hold compliance awareness (deferring or preserving segments marked under legal hold).
 - **Supported Deployment Topologies:**
-  1. *Single-Node / Standalone (`STANDALONE_FILESYSTEM`):* Local filesystem atomic claims with segment mutex.
+  1. *Single-Node / Standalone (`STANDALONE_FILESYSTEM`):* Local filesystem atomic claims with fail-closed segment mutex.
   2. *Shared Storage Multi-Instance (NFS/EFS with PostgreSQL):* Atomic filesystem claims combined with dedicated PostgreSQL advisory locks acquired first.
   3. *Separate Storage Multi-Instance (`DISTRIBUTED_POSTGRES_COORDINATED`):* Serialized strictly through centralized PostgreSQL advisory locks acquired first (fails closed if database coordination is unavailable).
   *Unsupported Topology:* Multi-instance deployments with separate local disks lacking PostgreSQL database coordination are explicitly rejected (fails closed).
 - **Zero-Deletion Boundary:** Background compaction is strictly additive and nondestructive. Raw JSONL files, companion manifests, WAL entries, and existing Parquet artifacts are never deleted or truncated by compaction.
 - **Backend Authority:** `apps/query-service` (`BackgroundCompactionService`, `CompactionDiscoveryService`, `CompactionLockCoordinatorService`).
-- **Observability:** Generates structured audit events (`COMPACTION_CYCLE_STARTED`, `COMPACTION_SEGMENT_CLAIMED`, `COMPACTION_SEGMENT_COMPLETED`, `COMPACTION_SEGMENT_FAILED`, `COMPACTION_SEGMENT_RETRY`, `COMPACTION_STALE_CLAIM_RECOVERED`, `COMPACTION_LEGAL_HOLD_PRESERVED`, `COMPACTION_LOCK_COORDINATION_FAILED`, `COMPACTION_STALE_RELEASE_IGNORED`, `COMPACTION_PUBLICATION_FENCED`, `COMPACTION_SEGMENT_PUBLISHED`).
+- **Observability:** Generates structured audit events (`COMPACTION_CYCLE_STARTED`, `COMPACTION_SEGMENT_CLAIMED`, `COMPACTION_SEGMENT_COMPLETED`, `COMPACTION_SEGMENT_FAILED`, `COMPACTION_SEGMENT_RETRY`, `COMPACTION_STALE_CLAIM_RECOVERED`, `COMPACTION_LEGAL_HOLD_PRESERVED`, `COMPACTION_LOCK_COORDINATION_FAILED`, `COMPACTION_STALE_RELEASE_IGNORED`, `COMPACTION_PUBLICATION_FENCED`, `COMPACTION_SEGMENT_PUBLISHED`, `COMPACTION_MUTEX_CONTENTION`, `COMPACTION_STALE_MUTEX_RECOVERED`, `COMPACTION_FAILURE_STATE_LOCK_FAILED`).
 
 ---
 

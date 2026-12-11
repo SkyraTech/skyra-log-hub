@@ -34,6 +34,8 @@ export interface QueryServiceConfig {
   compactionBatchSize: number;
   compactionMaxWorkers: number;
   compactionLockTtlMs: number;
+  compactionMutexTimeoutMs?: number;
+  compactionMutexLeaseTtlMs?: number;
   compactionRetryBackoffMs: number;
   compactionMaxRetries: number;
   compactionDeferLegalHold: boolean;

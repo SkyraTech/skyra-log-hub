@@ -266,6 +266,25 @@ test('Q-06E / Q-06F: Safe Background Storage Compaction & Live PostgreSQL/DuckDB
     const lock2 = await lockCoordinator2.claimSegment(candidate.descriptor);
     assert.equal(lock2, null, 'Worker 2 on separate local filesystem must fail to claim while Worker 1 holds PostgreSQL advisory lock');
 
+    // Shared-storage node running recoverStaleClaims() must NOT evict claim while Worker 1 holds live PG advisory lock
+    const configShared = new QueryConfigService({
+      nodeEnv: 'test',
+      databaseUrl: env.ISOLATED_DATABASE_URL,
+      archiveRoot: tempArchiveRoot,
+      parquetCacheRoot: tempCacheRoot,
+      parquetCacheEnabled: true,
+      compactionEnabled: true,
+      compactionLockTtlMs: 5000,
+    });
+    const sharedCoordinator = new CompactionLockCoordinatorService(parquetPathSafety, configShared, audit, prisma);
+    const origClaimRaw = fs.readFileSync(lock1.claimFilePath, 'utf8');
+    const expiredMock = JSON.parse(origClaimRaw);
+    expiredMock.expiresAt = new Date(Date.now() - 5000).toISOString();
+    fs.writeFileSync(lock1.claimFilePath, JSON.stringify(expiredMock, null, 2), 'utf8');
+    await sharedCoordinator.recoverStaleClaims();
+    assert.equal(fs.existsSync(lock1.claimFilePath), true, 'Shared recovery must NOT unlink claim while live node holds PostgreSQL advisory lock');
+    fs.writeFileSync(lock1.claimFilePath, origClaimRaw, 'utf8');
+
     // Test heartbeat renewal on Worker 1
     const renewed = await lockCoordinator.renewLease(lock1, 6000);
     assert.equal(renewed, true, 'Worker 1 heartbeat renewal must succeed over live dedicated DB session');

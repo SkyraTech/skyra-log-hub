@@ -209,17 +209,18 @@ graph TD
 - **Console BFF:** Zero Prisma dependencies. Direct raw `pg.Pool` connection with the `skyra_bff_sessions_runtime` role, restricted exclusively to `bff_sessions` and `bff_login_transactions`.
 - **Query Service:** Read-only connection pool using the `skyra_query_runtime` role with PostgreSQL enforcing `default_transaction_read_only=on`.
 
-### 5.1 Background Compaction & Distributed Coordination Architecture (BL-06 / Q-06G Hardened)
+### 5.1 Background Compaction & Distributed Coordination Architecture (BL-06 / Q-06H Hardened)
 - **Host Subsystem:** Runs autonomously within `apps/query-service` (`BackgroundCompactionService`), leveraging the existing embedded DuckDB engine, `DuckDbParquetConverter`, `FileParquetCatalogService`, and `ArchiveDiscoveryService`.
 - **Dual-Layer Distributed Coordination & Fencing Protocol:**
   1. *Authoritative Database Advisory Lock Acquired First:* In distributed mode (`DISTRIBUTED_POSTGRES_COORDINATED`), the non-blocking session-scoped `SELECT pg_try_advisory_lock(...)` is acquired over a dedicated `pg.Client` session prior to any filesystem claim inspection or mutation.
-  2. *Intra-Process & Cross-Process Segment Mutex (`.coord.lock`):* Filesystem claim operations (`claim`, `takeover`, `renew`, `release`, `recover`) execute under strict mutual exclusion, preventing TOCTOU races.
-  3. *Atomic Filesystem Claims & Generational Fencing:* Employs `.claims/<segment>.claim.json` files with monotonic generation tokens. Simultaneous takeover attempts guarantee exactly one winning successor.
-  4. *Mandatory Fail-Closed Semantics:* When database coordination is configured, connection failures or advisory lock contention immediately fail closed without unsafe single-instance fallback.
-  5. *Synchronized Heartbeat Lifecycle:* Managed by `CompactionHeartbeat` with sequential tick scheduling (no overlapping async callbacks) and clean wait-on-stop, preventing late renewals from recreating released claims.
-  6. *Enforceable Publication Fencing Boundary (`executeFencedPublication`):* Verifies DB session liveness and lease generation under mutex, linearizing artifact creation and preventing stale workers from publishing.
-  7. *Safe Claim Release & Safe Recovery Scan:* Verifies `claimId` and `generation`; stale workers and recovery scanners cannot delete newer replacement claims.
-  8. *Durable Failure State Store with Merge & Quarantine:* Compaction failure counts and backoff windows are atomically persisted to `.state/compaction-failures.json`, merging concurrent updates and quarantining corrupted files.
+  2. *Fail-Closed Segment Mutex (`.coord.lock` + `.gate`):* Filesystem claim operations (`claim`, `takeover`, `renew`, `release`, `recover`) execute under strict fail-closed mutual exclusion (`SegmentMutexAcquisitionError` on contention/deadlock). Fixed short-time eviction is prohibited; recovery verifies OS PID liveness, active in-process ownership, heartbeat leases, and PostgreSQL time before single-winner `.gate` replacement.
+  3. *Strict Lock Ordering Hierarchy:* Operations strictly follow `PG Advisory Lock -> In-Process Queue -> .coord.lock -> .coord.lock.gate`, eliminating cyclic deadlocks, with `AsyncLocalStorage` guarding against recursive re-entry.
+  4. *Atomic Filesystem Claims & Generational Fencing:* Employs `.claims/<segment>.claim.json` files with monotonic generation tokens. Simultaneous takeover attempts guarantee exactly one winning successor.
+  5. *Mandatory Fail-Closed Semantics:* When database coordination is configured, connection failures or advisory lock contention immediately fail closed without unsafe single-instance fallback.
+  6. *Synchronized Heartbeat Lifecycle:* Managed by `CompactionHeartbeat` and mutex heartbeat controllers with sequential tick scheduling (no overlapping async callbacks) and clean wait-on-stop.
+  7. *Enforceable Publication Fencing Boundary (`executeFencedPublication`):* Verifies DB session liveness and lease generation under mutex, linearizing artifact creation and preventing stale workers from publishing.
+  8. *Safe Claim Release & Safe Recovery Scan:* Verifies `claimId` and `generation` (plus PG advisory locks in distributed mode); stale workers and recovery scanners cannot delete newer replacement claims.
+  9. *Durable Failure State Store with Fail-Closed Locking:* Compaction failure counts and backoff windows are atomically persisted to `.state/compaction-failures.json` under verified PID/lockId `.lock` mutual exclusion, failing closed on contention and tracking cleared keys accurately.
 - **Fail-Safe Crash Recovery:** Stale claims exceeding lease TTL (default 15 minutes) are safely reclaimed with audit tracking. Orphaned staging files (`.staging-*.parquet`) are pruned during application bootstrap.
 - **Retention & Legal Hold Awareness:** Respects `ProjectRetention` configurations. When legal hold is active (`isLegalHold = true`), segments can be safely compacted into Parquet format for query efficiency while pruning is strictly forbidden; or compaction can honor `compactionDeferLegalHold` configuration.
 - **Strict Non-Destructive Invariant:** Background compaction is strictly additive; source JSONL archives, companion manifests, WAL logs, and existing Parquet artifacts are never removed or truncated.

@@ -1,5 +1,7 @@
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
+import * as crypto from 'node:crypto';
 import {
   Injectable,
   Logger,
@@ -10,7 +12,10 @@ import { QueryConfigService } from '../../../config/query-config.service.js';
 import { QueryAuditService } from '../../audit/query-audit.service.js';
 import { MaterializeSegmentUseCase } from './materialize-segment.use-case.js';
 import { RecoverMaterializationUseCase } from './recover-materialization.use-case.js';
-import { CompactionLockCoordinatorService } from './compaction-lock-coordinator.service.js';
+import {
+  CompactionLockCoordinatorService,
+  isProcessAlive,
+} from './compaction-lock-coordinator.service.js';
 import { CompactionDiscoveryService } from './compaction-discovery.service.js';
 import { ParquetPathSafetyService } from '../infrastructure/filesystem/parquet-path-safety.service.js';
 import type {
@@ -115,6 +120,8 @@ export class BackgroundCompactionService implements OnApplicationBootstrap, OnMo
 
   // Bounded retry tracking: maps segmentKey to failure count & timestamp
   private readonly failureTrackers = new Map<string, FailureTracker>();
+  private readonly clearedFailureKeys = new Set<string>();
+  private readonly stateSleepArray = new Int32Array(new SharedArrayBuffer(4));
 
   constructor(
     private readonly config: QueryConfigService,
@@ -308,6 +315,7 @@ export class BackgroundCompactionService implements OnApplicationBootstrap, OnMo
           if (result.success) {
             // Success: clear failure tracker and persist state
             this.failureTrackers.delete(segmentKey);
+            this.clearedFailureKeys.add(segmentKey);
             this.savePersistentFailures();
 
             totalConverted++;
@@ -365,6 +373,7 @@ export class BackgroundCompactionService implements OnApplicationBootstrap, OnMo
             currentTracker.terminal = currentTracker.failureCount >= this.config.compactionMaxRetries;
 
             this.failureTrackers.set(segmentKey, currentTracker);
+            this.clearedFailureKeys.delete(segmentKey);
             this.savePersistentFailures();
 
             const jobResult: CompactionJobResult = {
@@ -453,6 +462,7 @@ export class BackgroundCompactionService implements OnApplicationBootstrap, OnMo
    */
   public clearFailure(segmentKey: string): void {
     this.failureTrackers.delete(segmentKey);
+    this.clearedFailureKeys.add(segmentKey);
     this.savePersistentFailures();
   }
 
@@ -461,6 +471,7 @@ export class BackgroundCompactionService implements OnApplicationBootstrap, OnMo
    */
   public resetFailureTrackers(): void {
     this.failureTrackers.clear();
+    this.clearedFailureKeys.clear();
     try {
       if (fs.existsSync(this.failureStatePath)) {
         fs.unlinkSync(this.failureStatePath);
@@ -504,31 +515,185 @@ export class BackgroundCompactionService implements OnApplicationBootstrap, OnMo
     }
   }
 
+  private syncSleepMs(ms: number): void {
+    if (ms <= 0) return;
+    try {
+      Atomics.wait(this.stateSleepArray, 0, 0, ms);
+    } catch {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        // fallback brief wait if Atomics is unavailable
+      }
+    }
+  }
+
+  private atomicCreateLockFileSync(targetPath: string, content: string): 'CREATED' | 'EEXIST' {
+    const tmpPath = `${targetPath}.init-${process.pid}-${crypto.randomUUID()}.tmp`;
+    const fd = fs.openSync(tmpPath, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, content, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      fs.linkSync(tmpPath, targetPath);
+      return 'CREATED';
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') return 'EEXIST';
+      if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOTSUP') {
+        try {
+          const directFd = fs.openSync(targetPath, 'wx', 0o600);
+          try {
+            fs.writeFileSync(directFd, content, 'utf8');
+            fs.fsyncSync(directFd);
+          } finally {
+            fs.closeSync(directFd);
+          }
+          return 'CREATED';
+        } catch (directErr: unknown) {
+          if ((directErr as NodeJS.ErrnoException).code === 'EEXIST') return 'EEXIST';
+          throw directErr;
+        }
+      }
+      throw err;
+    } finally {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private isStateLockRecoverableSync(
+    lockPath: string,
+    hostname: string,
+  ): { recoverable: boolean; lockId?: string } {
+    try {
+      const stat = fs.statSync(lockPath);
+      const raw = fs.readFileSync(lockPath, 'utf8');
+      const parsed = JSON.parse(raw) as {
+        lockId?: string;
+        pid?: number;
+        hostname?: string;
+        expiresAt?: number;
+        leaseTtlMs?: number;
+      };
+      if (!parsed || typeof parsed.lockId !== 'string') {
+        return { recoverable: Date.now() - stat.mtimeMs > 1000 };
+      }
+      if (parsed.hostname === hostname && typeof parsed.pid === 'number') {
+        if (parsed.pid === process.pid) {
+          // Another owner in same PID shouldn't exist during synchronous save, unless orphaned
+          return {
+            recoverable: typeof parsed.expiresAt === 'number' && Date.now() > parsed.expiresAt,
+            lockId: parsed.lockId,
+          };
+        }
+        return { recoverable: !isProcessAlive(parsed.pid), lockId: parsed.lockId };
+      }
+      const ttl = Math.max(5000, parsed.leaseTtlMs ?? 30_000);
+      const expired = typeof parsed.expiresAt === 'number' && Date.now() > parsed.expiresAt;
+      const mtimeStale = Date.now() - stat.mtimeMs > ttl;
+      return { recoverable: expired && mtimeStale, lockId: parsed.lockId };
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { recoverable: false };
+      }
+      try {
+        const stat = fs.statSync(lockPath);
+        return { recoverable: Date.now() - stat.mtimeMs > 1000 };
+      } catch {
+        return { recoverable: false };
+      }
+    }
+  }
+
   /**
    * Atomically persists bounded failure records to disk.
-   * Merges on-disk state with in-memory state under a file lock to prevent losing
-   * failure records written concurrently by other workers.
+   * Merges on-disk state with in-memory state under an ownership-verified file lock.
+   * FAILS CLOSED: if the state lock cannot be acquired, never overwrites disk state unlocked.
    */
-  private savePersistentFailures(): void {
+  private savePersistentFailures(): boolean {
     const lockPath = `${this.failureStatePath}.lock`;
-    const acquireLock = (): boolean => {
-      try {
-        const fd = fs.openSync(lockPath, 'wx');
-        fs.closeSync(fd);
+    const gatePath = `${lockPath}.gate`;
+    const myLockId = crypto.randomUUID();
+    const myHostname = os.hostname();
+    const lockLeaseMs = Math.max(5000, this.config.compactionMutexLeaseTtlMs);
+
+    const tryAcquireLock = (): boolean => {
+      const now = Date.now();
+      const payload = JSON.stringify({
+        lockId: myLockId,
+        pid: process.pid,
+        hostname: myHostname,
+        acquiredAt: now,
+        leaseTtlMs: lockLeaseMs,
+        expiresAt: now + lockLeaseMs,
+      });
+
+      if (this.atomicCreateLockFileSync(lockPath, payload) === 'CREATED') {
         return true;
+      }
+
+      const evalResult = this.isStateLockRecoverableSync(lockPath, myHostname);
+      if (!evalResult.recoverable) {
+        return false;
+      }
+
+      const gateId = crypto.randomUUID();
+      const gatePayload = JSON.stringify({
+        gateId,
+        pid: process.pid,
+        hostname: myHostname,
+        createdAt: Date.now(),
+      });
+      if (this.atomicCreateLockFileSync(gatePath, gatePayload) !== 'CREATED') {
+        return false;
+      }
+
+      try {
+        if (!fs.existsSync(lockPath)) {
+          return this.atomicCreateLockFileSync(lockPath, payload) === 'CREATED';
+        }
+        const reEval = this.isStateLockRecoverableSync(lockPath, myHostname);
+        if (!reEval.recoverable) {
+          return false;
+        }
+        if (evalResult.lockId && reEval.lockId && evalResult.lockId !== reEval.lockId) {
+          return false;
+        }
+        fs.unlinkSync(lockPath);
+        return this.atomicCreateLockFileSync(lockPath, payload) === 'CREATED';
       } catch {
+        return false;
+      } finally {
         try {
-          const stat = fs.statSync(lockPath);
-          if (Date.now() - stat.mtimeMs > 5000) {
-            fs.unlinkSync(lockPath);
-            const fd2 = fs.openSync(lockPath, 'wx');
-            fs.closeSync(fd2);
-            return true;
+          if (fs.existsSync(gatePath)) {
+            const gRaw = fs.readFileSync(gatePath, 'utf8');
+            const gParsed = JSON.parse(gRaw) as { gateId?: string };
+            if (gParsed.gateId === gateId) {
+              fs.unlinkSync(gatePath);
+            }
           }
         } catch {
           // ignore
         }
-        return false;
+      }
+    };
+
+    const safeReleaseStateLock = (): void => {
+      try {
+        if (!fs.existsSync(lockPath)) return;
+        const raw = fs.readFileSync(lockPath, 'utf8');
+        const parsed = JSON.parse(raw) as { lockId?: string };
+        if (parsed.lockId === myLockId) {
+          fs.unlinkSync(lockPath);
+        }
+      } catch {
+        // never delete an unverified or replaced lock file
       }
     };
 
@@ -537,11 +702,27 @@ export class BackgroundCompactionService implements OnApplicationBootstrap, OnMo
       this.pathSafety.ensureDirectoryExists(stateDir);
 
       let locked = false;
-      for (let attempt = 0; attempt < 5; attempt++) {
-        if (acquireLock()) {
+      const waitBudgetMs = Math.min(500, Math.max(50, this.config.compactionMutexTimeoutMs));
+      const deadline = Date.now() + waitBudgetMs;
+
+      while (true) {
+        if (tryAcquireLock()) {
           locked = true;
           break;
         }
+        if (Date.now() >= deadline) break;
+        this.syncSleepMs(15);
+      }
+
+      if (!locked) {
+        this.logger.warn(
+          `Failed closed saving persistent compaction failure state: could not acquire ${lockPath} within ${waitBudgetMs}ms`,
+        );
+        this.audit.recordSecurityEvent({
+          eventType: 'COMPACTION_FAILURE_STATE_LOCK_FAILED',
+          detail: `Skipped unlocked state write for ${this.failureStatePath} after failing to acquire state lock`,
+        });
+        return false;
       }
 
       try {
@@ -554,8 +735,20 @@ export class BackgroundCompactionService implements OnApplicationBootstrap, OnMo
               Object.assign(onDiskFailures, parsed.failures);
             }
           } catch {
-            // ignore parse error during merge
+            // Quarantine corrupted state file before writing clean state
+            try {
+              const corruptPath = `${this.failureStatePath}.corrupt-${Date.now()}`;
+              fs.renameSync(this.failureStatePath, corruptPath);
+              this.logger.warn(`Quarantined corrupted failure state during save to ${corruptPath}`);
+            } catch {
+              // ignore
+            }
           }
+        }
+
+        // Remove keys explicitly cleared by this worker
+        for (const clearedKey of this.clearedFailureKeys) {
+          delete onDiskFailures[clearedKey];
         }
 
         // Merge in-memory failures over on-disk failures
@@ -589,22 +782,17 @@ export class BackgroundCompactionService implements OnApplicationBootstrap, OnMo
           failures: boundedFailures,
         };
 
-        const tmpPath = `${this.failureStatePath}.tmp-${process.pid}-${Date.now()}`;
+        const tmpPath = `${this.failureStatePath}.tmp-${process.pid}-${crypto.randomUUID()}`;
         fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf8');
         fs.renameSync(tmpPath, this.failureStatePath);
+        this.clearedFailureKeys.clear();
+        return true;
       } finally {
-        if (locked) {
-          try {
-            if (fs.existsSync(lockPath)) {
-              fs.unlinkSync(lockPath);
-            }
-          } catch {
-            // ignore
-          }
-        }
+        safeReleaseStateLock();
       }
     } catch (err: unknown) {
       this.logger.warn(`Failed persisting compaction failure state: ${String(err)}`);
+      return false;
     }
   }
 }

@@ -13,6 +13,7 @@ import { DuckDbParquetConverter } from '../../src/modules/parquet-cache/infrastr
 import { MaterializeSegmentUseCase } from '../../src/modules/parquet-cache/application/materialize-segment.use-case.js';
 import { RecoverMaterializationUseCase } from '../../src/modules/parquet-cache/application/recover-materialization.use-case.js';
 import { CompactionLockCoordinatorService } from '../../src/modules/parquet-cache/application/compaction-lock-coordinator.service.js';
+import { SegmentMutexAcquisitionError } from '../../src/modules/parquet-cache/domain/compaction.types.js';
 import { CompactionDiscoveryService } from '../../src/modules/parquet-cache/application/compaction-discovery.service.js';
 import { BackgroundCompactionService, CompactionHeartbeat } from '../../src/modules/parquet-cache/application/background-compaction.service.js';
 import { PathSafetyService } from '../../src/modules/archive-discovery/infrastructure/path-safety.service.js';
@@ -1406,6 +1407,467 @@ describe('Background Storage Compaction & Parquet Materialization (Q-06E / BL-06
       assert.equal(state.failures['seg-B'].failureCount, 1);
 
       compactor.resetFailureTrackers();
+    });
+  });
+
+  describe('8. Q-06H Fail-Closed Segment Mutex & Verified Ownership Hardening', () => {
+    it('fails closed on mutex timeout without executing protected callback (Q-06H Finding 1)', async () => {
+      const fastTimeoutConfig = new QueryConfigService({
+        nodeEnv: 'test',
+        archiveRoot: tempArchiveRoot,
+        parquetCacheRoot: tempCacheRoot,
+        compactionEnabled: true,
+        compactionMutexTimeoutMs: 120,
+        compactionMutexLeaseTtlMs: 10000,
+      });
+      const coordA = new CompactionLockCoordinatorService(parquetPathSafety, fastTimeoutConfig, audit);
+      const coordB = new CompactionLockCoordinatorService(parquetPathSafety, fastTimeoutConfig, audit);
+      const keyHash = coordA.buildKeyHash('q06h-fail-closed-timeout');
+
+      let releaseA!: () => void;
+      let notifyAEntered!: () => void;
+      const aEnteredPromise = new Promise<void>((r) => { notifyAEntered = r; });
+
+      const taskA = coordA.withSegmentMutex(keyHash, async () => {
+        notifyAEntered();
+        await new Promise<void>((resolve) => {
+          releaseA = resolve;
+        });
+        return 'A_DONE';
+      });
+
+      await aEnteredPromise;
+      let workerBExecuted = false;
+      const lockFilePath = path.join(parquetPathSafety.getClaimsDirectory(), `${keyHash}.coord.lock`);
+      assert.ok(fs.existsSync(lockFilePath), 'Worker A lock file must exist');
+      const originalLockRaw = fs.readFileSync(lockFilePath, 'utf8');
+
+      await assert.rejects(
+        async () => {
+          await coordB.withSegmentMutex(keyHash, async () => {
+            workerBExecuted = true;
+            return 'B_UNSAFE';
+          });
+        },
+        (err: unknown) =>
+          err instanceof SegmentMutexAcquisitionError && err.reason === 'TIMEOUT',
+        'Worker B must fail closed with SegmentMutexAcquisitionError on timeout',
+      );
+
+      assert.equal(workerBExecuted, false, 'Worker B callback MUST NEVER execute without mutex ownership');
+      assert.equal(fs.existsSync(lockFilePath), true, 'Worker A lock file must remain intact');
+      assert.equal(fs.readFileSync(lockFilePath, 'utf8'), originalLockRaw, 'Worker A lock file must not be altered');
+
+      releaseA();
+      assert.equal(await taskA, 'A_DONE');
+      assert.equal(coordA.getInProcessQueueCount(), 0);
+      assert.equal(coordB.getInProcessQueueCount(), 0);
+    });
+
+    it('protects healthy lock older than 5 seconds from unsafe fixed-time eviction (Q-06H Finding 2)', async () => {
+      const fastConfig = new QueryConfigService({
+        nodeEnv: 'test',
+        archiveRoot: tempArchiveRoot,
+        parquetCacheRoot: tempCacheRoot,
+        compactionEnabled: true,
+        compactionMutexTimeoutMs: 120,
+        compactionMutexLeaseTtlMs: 30000,
+      });
+      const coordA = new CompactionLockCoordinatorService(parquetPathSafety, fastConfig, audit);
+      const coordB = new CompactionLockCoordinatorService(parquetPathSafety, fastConfig, audit);
+      const keyHash = coordA.buildKeyHash('q06h-healthy-over-5s');
+      const claimsDir = parquetPathSafety.getClaimsDirectory();
+      parquetPathSafety.ensureDirectoryExists(claimsDir);
+      const lockFilePath = path.join(claimsDir, `${keyHash}.coord.lock`);
+
+      let releaseA!: () => void;
+      let notifyA!: () => void;
+      const aReady = new Promise<void>((r) => { notifyA = r; });
+
+      const taskA = coordA.withSegmentMutex(keyHash, async () => {
+        notifyA();
+        await new Promise<void>((r) => { releaseA = r; });
+        return 'HEALTHY_A';
+      });
+
+      await aReady;
+      // Backdate mtime of Worker A's healthy lock by 6.5 seconds (> old 5000ms eviction threshold)
+      const pastDate = new Date(Date.now() - 6500);
+      fs.utimesSync(lockFilePath, pastDate, pastDate);
+
+      let bRan = false;
+      await assert.rejects(
+        async () => {
+          await coordB.withSegmentMutex(keyHash, async () => {
+            bRan = true;
+          });
+        },
+        SegmentMutexAcquisitionError,
+        'Contender must NOT evict a healthy lock merely because mtime > 5 seconds',
+      );
+      assert.equal(bRan, false);
+      assert.equal(fs.existsSync(lockFilePath), true);
+
+      releaseA();
+      assert.equal(await taskA, 'HEALTHY_A');
+    });
+
+    it('detects and rejects recursive mutex acquisition to prevent deadlocks and cleans queue on exception', async () => {
+      const coord = new CompactionLockCoordinatorService(parquetPathSafety, config, audit);
+      const keyHash = coord.buildKeyHash('q06h-deadlock-and-cleanup');
+
+      // 1. Recursive deadlock detection
+      await assert.rejects(
+        async () => {
+          await coord.withSegmentMutex(keyHash, async () => {
+            await coord.withSegmentMutex(keyHash, async () => 'NEVER');
+          });
+        },
+        (err: unknown) =>
+          err instanceof SegmentMutexAcquisitionError && err.reason === 'DEADLOCK',
+      );
+      assert.equal(coord.getInProcessQueueCount(), 0, 'Queue map must be empty after recursive error');
+
+      // 2. Exception cleanup and subsequent acquisition
+      await assert.rejects(
+        async () => {
+          await coord.withSegmentMutex(keyHash, async () => {
+            throw new Error('Injected callback failure');
+          });
+        },
+        /Injected callback failure/,
+      );
+      assert.equal(coord.getInProcessQueueCount(), 0, 'Queue map must be empty after callback exception');
+
+      const lockFilePath = path.join(parquetPathSafety.getClaimsDirectory(), `${keyHash}.coord.lock`);
+      assert.equal(fs.existsSync(lockFilePath), false, 'Lock file must not leak after callback exception');
+
+      const ok = await coord.withSegmentMutex(keyHash, async () => 'RECOVERED_AFTER_ERROR');
+      assert.equal(ok, 'RECOVERED_AFTER_ERROR');
+      assert.equal(coord.getInProcessQueueCount(), 0);
+    });
+
+    it('in-process queue times out cleanly without corrupting tail or allowing stale entry to skip active owner', async () => {
+      const fastConfig = new QueryConfigService({
+        nodeEnv: 'test',
+        archiveRoot: tempArchiveRoot,
+        parquetCacheRoot: tempCacheRoot,
+        compactionEnabled: true,
+        compactionMutexTimeoutMs: 80,
+      });
+      const coord = new CompactionLockCoordinatorService(parquetPathSafety, fastConfig, audit);
+      const keyHash = coord.buildKeyHash('q06h-queue-integrity');
+
+      let releaseT1!: () => void;
+      let t1Started!: () => void;
+      const t1Ready = new Promise<void>((r) => { t1Started = r; });
+
+      const t1 = coord.withSegmentMutex(keyHash, async () => {
+        t1Started();
+        await new Promise<void>((r) => { releaseT1 = r; });
+        return 'T1_DONE';
+      });
+      await t1Ready;
+
+      // Task 2 enters same-instance queue and times out after 80ms while T1 holds lock
+      let t2Ran = false;
+      await assert.rejects(
+        async () => {
+          await coord.withSegmentMutex(keyHash, async () => {
+            t2Ran = true;
+          });
+        },
+        (err: unknown) => err instanceof SegmentMutexAcquisitionError && err.reason === 'TIMEOUT',
+      );
+      assert.equal(t2Ran, false);
+
+      // Task 3 enters after Task 2 timed out while T1 STILL holds the lock — Task 3 must NOT skip T1!
+      let t1Finished = false;
+      let t3ObservedT1Finished = false;
+      const t3 = coord.withSegmentMutex(keyHash, async () => {
+        t3ObservedT1Finished = t1Finished;
+        return 'T3_DONE';
+      }, { timeoutMs: 2000 });
+
+      await new Promise((r) => setTimeout(r, 40));
+      t1Finished = true;
+      releaseT1();
+
+      assert.equal(await t1, 'T1_DONE');
+      assert.equal(await t3, 'T3_DONE');
+      assert.equal(t3ObservedT1Finished, true, 'Task 3 must wait for Task 1 even after Task 2 timed out');
+      assert.equal(coord.getInProcessQueueCount(), 0, 'Queue map must be completely cleaned up');
+    });
+
+    it('recovers dead PID mutex lock with a single winner among concurrent contenders and preserves safe release after transfer', async () => {
+      const contentionConfig = new QueryConfigService({
+        nodeEnv: 'test',
+        archiveRoot: tempArchiveRoot,
+        parquetCacheRoot: tempCacheRoot,
+        compactionEnabled: true,
+        compactionMutexTimeoutMs: 120,
+        compactionMutexLeaseTtlMs: 5000,
+      });
+      const coord1 = new CompactionLockCoordinatorService(parquetPathSafety, contentionConfig, audit);
+      const coord2 = new CompactionLockCoordinatorService(parquetPathSafety, contentionConfig, audit);
+      const keyHash = coord1.buildKeyHash('q06h-dead-pid-recovery');
+      const claimsDir = parquetPathSafety.getClaimsDirectory();
+      parquetPathSafety.ensureDirectoryExists(claimsDir);
+      const lockFilePath = path.join(claimsDir, `${keyHash}.coord.lock`);
+
+      // Write an orphaned lock owned by a non-existent OS PID
+      fs.writeFileSync(lockFilePath, JSON.stringify({
+        lockId: 'crashed-lock-id',
+        pid: 99999999,
+        hostname: os.hostname(),
+        workerId: 'crashed-worker',
+        acquiredAt: Date.now() - 1000,
+        lastHeartbeatAt: Date.now() - 1000,
+        leaseTtlMs: 5000,
+        expiresAt: Date.now() + 4000,
+      }, null, 2), 'utf8');
+
+      let activeInside = 0;
+      let maxConcurrent = 0;
+      let winnerCount = 0;
+      let timeoutCount = 0;
+
+      const attempt = async (c: CompactionLockCoordinatorService) => {
+        try {
+          await c.withSegmentMutex(keyHash, async () => {
+            activeInside++;
+            maxConcurrent = Math.max(maxConcurrent, activeInside);
+            winnerCount++;
+            // Hold longer than contender timeout so loser must fail closed
+            await new Promise((r) => setTimeout(r, 220));
+            activeInside--;
+          });
+        } catch (err: unknown) {
+          if (err instanceof SegmentMutexAcquisitionError) {
+            timeoutCount++;
+          } else {
+            throw err;
+          }
+        }
+      };
+
+      await Promise.all([attempt(coord1), attempt(coord2)]);
+
+      assert.equal(winnerCount, 1, 'Exactly one contender must win dead-PID recovery');
+      assert.equal(timeoutCount, 1, 'Second contender must fail closed');
+      assert.equal(maxConcurrent, 1, 'Strict mutual exclusion must hold');
+      assert.equal(fs.existsSync(lockFilePath), false, 'Winner must release lock cleanly');
+    });
+
+    it('claimSegment, renewLease, verifyOwnership, executeFencedPublication, and releaseClaim all fail closed on mutex contention', async () => {
+      const fixture = createSealedSegmentFixture(tenantId, projectId, environment, serviceName, partitionDate, 'segment-mutex-all-callers.jsonl', 5);
+      const descriptor = {
+        id: fixture.segmentRecord.id,
+        tenantId,
+        projectId,
+        environment,
+        serviceName,
+        date: partitionDate,
+        segmentFilename: 'segment-mutex-all-callers.jsonl',
+        resolvedPath: fixture.fullPath,
+        byteSize: Number(fixture.segmentRecord.byteSize),
+        recordCount: 5,
+        sha256Checksum: fixture.sha256,
+        firstEventTimestamp: fixture.segmentRecord.firstEventTimestamp.toISOString(),
+        lastEventTimestamp: fixture.segmentRecord.lastEventTimestamp.toISOString(),
+        finalizedAt: fixture.segmentRecord.finalizedAt.toISOString(),
+        verifiedAt: new Date().toISOString(),
+        integrityStatus: 'VERIFIED' as const,
+      };
+
+      const shortConfig = new QueryConfigService({
+        nodeEnv: 'test',
+        archiveRoot: tempArchiveRoot,
+        parquetCacheRoot: tempCacheRoot,
+        compactionEnabled: true,
+        compactionMutexTimeoutMs: 80,
+      });
+      const holder = new CompactionLockCoordinatorService(parquetPathSafety, shortConfig, audit);
+      const caller = new CompactionLockCoordinatorService(parquetPathSafety, shortConfig, audit);
+
+      // Acquire a real claim first for testing subsequent contended operations
+      const realHandle = await caller.claimSegment(descriptor);
+      assert.ok(realHandle);
+      const claimRawBefore = fs.readFileSync(realHandle.claimFilePath, 'utf8');
+
+      const keyHash = holder.buildKeyHash(holder.buildSegmentKey(descriptor));
+      let releaseHolder!: () => void;
+      let notifyHeld!: () => void;
+      const heldReady = new Promise<void>((r) => { notifyHeld = r; });
+
+      const holderTask = holder.withSegmentMutex(keyHash, async () => {
+        notifyHeld();
+        await new Promise<void>((r) => { releaseHolder = r; });
+      }, { timeoutMs: 2000 });
+      await heldReady;
+
+      // 1. renewLease fails closed
+      assert.equal(await caller.renewLease(realHandle), false, 'renewLease must return false on mutex contention');
+      assert.equal(fs.readFileSync(realHandle.claimFilePath, 'utf8'), claimRawBefore, 'Claim must not be mutated');
+
+      // 2. verifyOwnership fails closed
+      assert.equal(await caller.verifyOwnership(realHandle), false, 'verifyOwnership must return false on mutex contention');
+
+      // 3. executeFencedPublication fails closed without invoking callback
+      let published = false;
+      await assert.rejects(
+        async () => {
+          await caller.executeFencedPublication(realHandle, async () => {
+            published = true;
+          });
+        },
+        SegmentMutexAcquisitionError,
+      );
+      assert.equal(published, false, 'Publication callback must never run on mutex contention');
+
+      // 4. recoverStaleClaims skips contended claim safely
+      const recoveredCount = await caller.recoverStaleClaims();
+      assert.ok(fs.existsSync(realHandle.claimFilePath), 'Claim file must not be deleted during contended recovery');
+      void recoveredCount;
+
+      // 5. releaseClaim fails closed without deleting unowned file while contended
+      await caller.releaseClaim(realHandle);
+      assert.ok(fs.existsSync(realHandle.claimFilePath), 'releaseClaim must not unlink file without mutex ownership');
+
+      releaseHolder();
+      await holderTask;
+
+      // Clean up after releasing mutex
+      realHandle.released = false;
+      await caller.releaseClaim(realHandle);
+      assert.equal(fs.existsSync(realHandle.claimFilePath), false);
+    });
+
+    it('persistent failure-state fails closed when state lock is held by live owner and clears keys on operator reset', async () => {
+      const fastCfg = new QueryConfigService({
+        nodeEnv: 'test',
+        archiveRoot: tempArchiveRoot,
+        parquetCacheRoot: tempCacheRoot,
+        compactionEnabled: true,
+        compactionMutexTimeoutMs: 60,
+        compactionMutexLeaseTtlMs: 10000,
+      });
+      const testCompactor = new BackgroundCompactionService(
+        fastCfg,
+        audit,
+        materializeUseCase,
+        recoverUseCase,
+        lockCoordinator,
+        discoveryService,
+        parquetPathSafety,
+      );
+      testCompactor.resetFailureTrackers();
+
+      const failureFile = path.join(parquetPathSafety.getCacheRoot(), '.state', 'compaction-failures.json');
+      const lockFile = `${failureFile}.lock`;
+      fs.mkdirSync(path.dirname(failureFile), { recursive: true });
+
+      fs.writeFileSync(failureFile, JSON.stringify({
+        version: '1.0',
+        updatedAt: new Date().toISOString(),
+        failures: {
+          'existing-disk-seg': {
+            segmentKey: 'existing-disk-seg',
+            failureCount: 1,
+            firstFailureTime: 1000,
+            lastFailureTime: 2000,
+            lastError: 'Err',
+            terminal: false,
+          },
+        },
+      }), 'utf8');
+
+      // Hold the state lock as another live PID (or unexpired in-process owner)
+      fs.writeFileSync(lockFile, JSON.stringify({
+        lockId: 'live-external-state-lock',
+        pid: process.pid,
+        hostname: os.hostname(),
+        acquiredAt: Date.now(),
+        leaseTtlMs: 30000,
+        expiresAt: Date.now() + 30000,
+      }), 'utf8');
+
+      testCompactor['failureTrackers'].set('new-seg', {
+        failureCount: 1,
+        firstFailureTime: 3000,
+        lastFailureTime: 3000,
+        lastError: 'Should not overwrite unlocked',
+        terminal: false,
+      });
+
+      const saved = testCompactor['savePersistentFailures']();
+      assert.equal(saved, false, 'savePersistentFailures MUST fail closed when state lock cannot be acquired');
+      assert.equal(fs.existsSync(lockFile), true, 'Held state lock must not be deleted');
+
+      const diskAfterFailedSave = JSON.parse(fs.readFileSync(failureFile, 'utf8'));
+      assert.equal(diskAfterFailedSave.failures['new-seg'], undefined, 'Unlocked write must not happen');
+      assert.ok(diskAfterFailedSave.failures['existing-disk-seg'], 'Existing disk record must be untouched');
+
+      // Remove external lock and verify normal save + clearFailure removes cleared key from disk
+      fs.unlinkSync(lockFile);
+      assert.equal(testCompactor['savePersistentFailures'](), true);
+      const diskAfterValidSave = JSON.parse(fs.readFileSync(failureFile, 'utf8'));
+      assert.ok(diskAfterValidSave.failures['new-seg']);
+      assert.ok(diskAfterValidSave.failures['existing-disk-seg']);
+
+      testCompactor.clearFailure('new-seg');
+      const diskAfterClear = JSON.parse(fs.readFileSync(failureFile, 'utf8'));
+      assert.equal(diskAfterClear.failures['new-seg'], undefined, 'Cleared failure key must be deleted from disk');
+      assert.ok(diskAfterClear.failures['existing-disk-seg'], 'Unrelated disk records must remain intact');
+
+      testCompactor.resetFailureTrackers();
+    });
+
+    it('gracefully completes shutdown while a worker holds the segment mutex and cleans up queue/lock', async () => {
+      const fixture = createSealedSegmentFixture(tenantId, projectId, environment, serviceName, partitionDate, 'segment-shutdown-mutex.jsonl', 5);
+      await inMemoryRepo.saveSegment(fixture.segmentRecord);
+
+      let enterBarrier!: () => void;
+      const entered = new Promise<void>((r) => { enterBarrier = r; });
+      let releaseBarrier!: () => void;
+      const barrier = new Promise<void>((r) => { releaseBarrier = r; });
+
+      const stubMaterialize = {
+        execute: async (desc: any, corrId?: string, opts?: any) => {
+          enterBarrier();
+          await barrier;
+          return materializeUseCase.execute(desc, corrId, opts);
+        },
+      } as unknown as MaterializeSegmentUseCase;
+
+      const shutdownCompactor = new BackgroundCompactionService(
+        config,
+        audit,
+        stubMaterialize,
+        recoverUseCase,
+        lockCoordinator,
+        discoveryService,
+        parquetPathSafety,
+      );
+
+      // Simulate active tick holding claim & mutex
+      shutdownCompactor['inFlightWork'] = shutdownCompactor.compactOnce();
+      shutdownCompactor['isProcessing'] = true;
+
+      await entered;
+
+      let destroyResolved = false;
+      const destroyPromise = shutdownCompactor.onModuleDestroy().then(() => {
+        destroyResolved = true;
+      });
+
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(destroyResolved, false, 'onModuleDestroy must await in-flight compaction');
+
+      releaseBarrier();
+      await destroyPromise;
+      assert.equal(destroyResolved, true);
+      assert.equal(lockCoordinator.getInProcessQueueCount(), 0);
     });
   });
 });

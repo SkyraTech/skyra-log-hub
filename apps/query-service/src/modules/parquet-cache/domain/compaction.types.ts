@@ -87,3 +87,34 @@ export interface PersistentFailureState {
   readonly updatedAt: string;
   readonly failures: Record<string, PersistentFailureRecord>;
 }
+
+export type SegmentMutexErrorReason = 'TIMEOUT' | 'DEADLOCK' | 'FILESYSTEM_ERROR';
+
+export class SegmentMutexAcquisitionError extends Error {
+  constructor(
+    message: string,
+    public readonly reason: SegmentMutexErrorReason,
+    public readonly keyHash: string,
+  ) {
+    super(message);
+    this.name = 'SegmentMutexAcquisitionError';
+  }
+}
+
+export interface SegmentMutexLockRecord {
+  readonly lockId: string;
+  readonly pid: number;
+  readonly hostname: string;
+  readonly workerId: string;
+  readonly acquiredAt: number;
+  readonly lastHeartbeatAt: number;
+  readonly leaseTtlMs: number;
+  readonly expiresAt: number;
+}
+
+export interface SegmentMutexGateRecord {
+  readonly gateId: string;
+  readonly pid: number;
+  readonly hostname: string;
+  readonly createdAt: number;
+}

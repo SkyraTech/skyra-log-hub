@@ -136,20 +136,21 @@ Storage lifecycle progression separates edge shipping from server-side compactio
    ```
 4. **Metadata Catalog Registration:** The segment is registered in PostgreSQL (`ArchiveSegment`) recording segment file path, event count, byte size, min timestamp, and max timestamp.
 
-### 4.2 Automated Server-Side Background Compaction (BL-06 / Q-06G Hardened)
+### 4.2 Automated Server-Side Background Compaction (BL-06 / Q-06H Hardened)
 Automated Parquet materialization runs autonomously within `query-service` via `BackgroundCompactionService`:
 1. **Continuous Discovery:** Periodically discovers unmaterialized sealed segments via PostgreSQL `ArchiveSegment` catalog queries or bounded filesystem directory walks.
 2. **Manifest Verification:** Verifies companion `.manifest.json` SHA-256 digests, record counts, and schema conformance via `ManifestVerifierService` before materialization.
-3. **Hardened Dual-Layer Distributed Locking:** Prevents duplicate conversion using dedicated-session PostgreSQL advisory locks (`SELECT pg_try_advisory_lock(...)`) bound to explicit `pg.Client` connections (acquired FIRST in distributed mode, fail-closed) and atomic filesystem claim files (`.claims/<segment>.claim.json`) guarded by a segment mutex (`.coord.lock`).
-4. **Single-Winner Takeover & Generational Fencing:** Simultaneous takeover attempts on expired claims are serialized under mutex; exactly one contender wins and increments `generation`, while other contenders fail closed.
-5. **Synchronized Heartbeat Lifecycle:** `CompactionHeartbeat` extends leases during conversion with sequential execution (preventing overlapping async callbacks) and awaits in-flight renewal completion on shutdown.
-6. **Enforceable Publication Fencing Boundary:** Prior to atomic Parquet publication, `executeFencedPublication` verifies DB session liveness and generation under mutex. Stale or superseded workers are fenced out with staging files safely removed.
-7. **Safe Claim Release & Stale Scan Safety:** Stale release and recovery scans verify claim ownership under mutex; a stale scan or worker release can never delete a valid successor's replacement claim.
-8. **Durable Failure Tracking with Merge:** Failure records and exponential backoff states are persisted in `.state/compaction-failures.json` using atomic file locks and state merging, surviving process restarts and quarantining corrupted files.
-9. **Staging & Atomic Rename:** Compaction writes output Parquet to a staging file (`.staging-<id>.parquet`) within the Parquet cache directory, verifies non-empty output and readability, and performs an atomic rename to final destination.
-10. **Crash Recovery & Stale Lease Reclaim:** Stale claims past TTL (default 15 minutes) are evicted automatically with monotonic generation increments. Orphaned staging files are purged upon service startup.
-11. **Retention & Legal Hold Compliance:** Inspects `ProjectRetention` settings. Segments under active legal hold are safely materialized without risking data loss.
-12. **Strict Non-Destructive Invariant:** Background compaction is strictly additive; source JSONL archive files and manifests are never deleted or modified during compaction.
+3. **Hardened Dual-Layer Distributed Locking:** Prevents duplicate conversion using dedicated-session PostgreSQL advisory locks (`SELECT pg_try_advisory_lock(...)`) bound to explicit `pg.Client` connections (acquired FIRST in distributed mode, fail-closed) and atomic filesystem claim files (`.claims/<segment>.claim.json`) guarded by a fail-closed segment mutex (`.coord.lock`). Protected callbacks never run on mutex acquisition timeout or recursive deadlock.
+4. **Verified Lock Ownership & Safe Eviction:** `.coord.lock` never uses fixed-5s eviction timeouts; live healthy owners are protected via active heartbeats, OS PID liveness checks, and PostgreSQL clock verification, with dead-lock recovery serialized under an atomic `.gate`.
+5. **Single-Winner Takeover & Generational Fencing:** Simultaneous takeover attempts on expired claims are serialized under mutex; exactly one contender wins and increments `generation`, while other contenders fail closed.
+6. **Synchronized Heartbeat Lifecycle:** `CompactionHeartbeat` and mutex heartbeat controllers extend leases during conversion with sequential execution (preventing overlapping async callbacks) and await in-flight renewal completion before release.
+7. **Enforceable Publication Fencing Boundary:** Prior to atomic Parquet publication, `executeFencedPublication` verifies DB session liveness and generation under mutex. Stale or superseded workers are fenced out with staging files safely removed.
+8. **Safe Claim Release & Stale Scan Safety:** Stale release and recovery scans acquire PG advisory locks first in distributed mode and verify claim ownership under mutex; a stale scan or worker release can never delete a valid successor's replacement claim.
+9. **Durable Failure Tracking with Fail-Closed Locking:** Failure records and exponential backoff states are persisted in `.state/compaction-failures.json` using verified atomic file locks (failing closed if contention prevents safe locking), merging concurrent updates cleanly, tracking cleared keys, and quarantining corrupted files.
+10. **Staging & Atomic Rename:** Compaction writes output Parquet to a staging file (`.staging-<id>.parquet`) within the Parquet cache directory, verifies non-empty output and readability, and performs an atomic rename to final destination.
+11. **Crash Recovery & Stale Lease Reclaim:** Stale claims past TTL (default 15 minutes) are evicted automatically with monotonic generation increments. Orphaned staging files are purged upon service startup.
+12. **Retention & Legal Hold Compliance:** Inspects `ProjectRetention` settings. Segments under active legal hold are safely materialized without risking data loss.
+13. **Strict Non-Destructive Invariant:** Background compaction is strictly additive; source JSONL archive files and manifests are never deleted or modified during compaction.
 
 ---
 
