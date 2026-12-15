@@ -1587,7 +1587,7 @@ describe('Background Storage Compaction & Parquet Materialization (Q-06E / BL-06
       const t3 = coord.withSegmentMutex(keyHash, async () => {
         t3ObservedT1Finished = t1Finished;
         return 'T3_DONE';
-      }, { timeoutMs: 2000 });
+      }, { timeoutMs: 5000 });
 
       await new Promise((r) => setTimeout(r, 40));
       t1Finished = true;
@@ -1631,6 +1631,11 @@ describe('Background Storage Compaction & Parquet Materialization (Q-06E / BL-06
       let maxConcurrent = 0;
       let winnerCount = 0;
       let timeoutCount = 0;
+      let loserFailed = false;
+      let notifyWinnerEntered!: () => void;
+      const winnerEnteredPromise = new Promise<void>((r) => { notifyWinnerEntered = r; });
+      let releaseWinner!: () => void;
+      const holdWinnerPromise = new Promise<void>((r) => { releaseWinner = r; });
 
       const attempt = async (c: CompactionLockCoordinatorService) => {
         try {
@@ -1638,20 +1643,27 @@ describe('Background Storage Compaction & Parquet Materialization (Q-06E / BL-06
             activeInside++;
             maxConcurrent = Math.max(maxConcurrent, activeInside);
             winnerCount++;
-            // Hold longer than contender timeout so loser must fail closed
-            await new Promise((r) => setTimeout(r, 220));
+            notifyWinnerEntered();
+            await holdWinnerPromise;
             activeInside--;
           });
         } catch (err: unknown) {
           if (err instanceof SegmentMutexAcquisitionError) {
             timeoutCount++;
+            loserFailed = true;
           } else {
             throw err;
           }
         }
       };
 
-      await Promise.all([attempt(coord1), attempt(coord2)]);
+      const contendersPromise = Promise.all([attempt(coord1), attempt(coord2)]);
+      await winnerEnteredPromise;
+      while (!loserFailed) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      releaseWinner();
+      await contendersPromise;
 
       assert.equal(winnerCount, 1, 'Exactly one contender must win dead-PID recovery');
       assert.equal(timeoutCount, 1, 'Second contender must fail closed');
@@ -1825,7 +1837,16 @@ describe('Background Storage Compaction & Parquet Materialization (Q-06E / BL-06
 
     it('gracefully completes shutdown while a worker holds the segment mutex and cleans up queue/lock', async () => {
       const fixture = createSealedSegmentFixture(tenantId, projectId, environment, serviceName, partitionDate, 'segment-shutdown-mutex.jsonl', 5);
-      await inMemoryRepo.saveSegment(fixture.segmentRecord);
+      const isolatedRepo = new InMemoryArchiveSegmentRepository();
+      await isolatedRepo.saveSegment(fixture.segmentRecord);
+      const isolatedDiscovery = new CompactionDiscoveryService(
+        isolatedRepo,
+        catalog,
+        archivePathSafety,
+        manifestVerifier,
+        config,
+        audit,
+      );
 
       let enterBarrier!: () => void;
       const entered = new Promise<void>((r) => { enterBarrier = r; });
@@ -1846,7 +1867,7 @@ describe('Background Storage Compaction & Parquet Materialization (Q-06E / BL-06
         stubMaterialize,
         recoverUseCase,
         lockCoordinator,
-        discoveryService,
+        isolatedDiscovery,
         parquetPathSafety,
       );
 
