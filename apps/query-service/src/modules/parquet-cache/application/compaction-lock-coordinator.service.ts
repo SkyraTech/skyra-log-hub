@@ -530,7 +530,6 @@ export class CompactionLockCoordinatorService {
         prevChain.then(() => 'TURN' as const),
         new Promise<'TIMEOUT'>((resolve) => {
           queueTimeoutTimer = setTimeout(() => resolve('TIMEOUT'), maxWaitMs);
-          queueTimeoutTimer.unref();
         }),
       ]);
       inProcessTurnAcquired = raceResult === 'TURN';
